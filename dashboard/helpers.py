@@ -112,6 +112,95 @@ def trace_table_rows(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return rows
 
 
+def execution_display_view(result: Any) -> dict[str, Any]:
+    """Build a non-mutating, defensive view of the runner's actual return value.
+
+    The runner's summary intentionally omits ``fault_type``. In that case the
+    view reads it from the returned Scenario or recorded step events; it never
+    invents a value. The oracle result remains the runner summary's ``passed``
+    field, with a consistency flag against the final verifier record.
+    """
+    result = result if isinstance(result, dict) else {}
+    raw_summary = result.get("summary")
+    summary = raw_summary if isinstance(raw_summary, dict) else {}
+    raw_events = result.get("events")
+    events = [event for event in raw_events if isinstance(event, dict)] if isinstance(raw_events, list) else []
+    last_event = events[-1] if events else {}
+    raw_scenario = result.get("scenario")
+
+    def scenario_value(name: str) -> Any:
+        if isinstance(raw_scenario, dict):
+            return raw_scenario.get(name)
+        return getattr(raw_scenario, name, None) if raw_scenario is not None else None
+
+    fault_type = summary.get("fault_type")
+    if not isinstance(fault_type, str) or not fault_type.strip():
+        fault_type = scenario_value("fault_type")
+    if not isinstance(fault_type, str) or not fault_type.strip():
+        fault_type = last_event.get("fault_type")
+
+    fault_enabled = summary.get("fault_enabled")
+    if not isinstance(fault_enabled, bool):
+        fault_enabled = scenario_value("fault_enabled")
+    if not isinstance(fault_enabled, bool):
+        fault_enabled = last_event.get("fault_enabled")
+
+    verifier = last_event.get("verifier")
+    verifier = verifier if isinstance(verifier, dict) else {}
+    summary_passed = summary.get("passed")
+    verifier_passed = verifier.get("passed")
+    summary_passed = summary_passed if isinstance(summary_passed, bool) else None
+    verifier_passed = verifier_passed if isinstance(verifier_passed, bool) else None
+    final_oracle_passed = summary_passed
+    if final_oracle_passed is None:
+        final_oracle_passed = verifier_passed
+    consistency_error = (
+        summary_passed is not None
+        and verifier_passed is not None
+        and summary_passed != verifier_passed
+    )
+
+    def first_present(*values: Any) -> Any:
+        return next((value for value in values if value is not None), None)
+
+    steps_executed = summary.get("steps_executed")
+    if not isinstance(steps_executed, int) or isinstance(steps_executed, bool):
+        steps_executed = (
+            sum(event.get("step_executed") is True for event in events)
+            if events and any("step_executed" in event for event in events) else None
+        )
+    intervention_count = summary.get("intervention_count")
+    if not isinstance(intervention_count, int) or isinstance(intervention_count, bool):
+        intervention_count = (
+            sum(event.get("intervention") is True for event in events)
+            if events and any("intervention" in event for event in events) else None
+        )
+    aborted = summary.get("aborted")
+    if not isinstance(aborted, bool):
+        aborted = any(event.get("decision") == "abort" for event in events) if events else None
+
+    return {
+        "task_id": first_present(summary.get("task_id"), last_event.get("task_id")),
+        "seed": first_present(summary.get("seed"), last_event.get("seed")),
+        "policy": first_present(summary.get("policy"), last_event.get("policy")),
+        "scenario_hash": first_present(summary.get("scenario_hash"), last_event.get("scenario_hash")),
+        "fault_type": fault_type if isinstance(fault_type, str) and fault_type.strip() else None,
+        "fault_enabled": fault_enabled if isinstance(fault_enabled, bool) else None,
+        "fault_step": first_present(summary.get("fault_step"), scenario_value("fault_step"), last_event.get("fault_step")),
+        "steps_executed": steps_executed,
+        "intervention_count": intervention_count,
+        "aborted": aborted,
+        "final_result": first_present(summary.get("final_result"), verifier.get("actual")),
+        "final_oracle_passed": final_oracle_passed,
+        "final_verifier": verifier or None,
+        "verifier_passed": verifier_passed,
+        "summary_passed": summary_passed,
+        "summary_verifier_mismatch": consistency_error,
+        "events": events,
+        "summary_available": bool(summary),
+    }
+
+
 def load_phase98_pilot_results(
     project_root: str | Path = PROJECT_ROOT,
 ) -> tuple[dict[str, Any] | None, str | None]:

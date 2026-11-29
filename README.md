@@ -92,7 +92,7 @@ python -m pip install -r requirements-dashboard.txt
 python -m streamlit run dashboard/app.py --server.headless true --browser.gatherUsageStats false
 ```
 
-For a fully offline installation, provide the required wheels in a local wheelhouse and use `python -m pip install --no-index --find-links <wheelhouse> -r requirements-dashboard.txt`. No dependencies were installed while preparing the dashboard, so Streamlit runtime and UI rendering still require verification in an environment where the dependency is available.
+For a fully offline installation, provide the required wheels in a local wheelhouse and use `python -m pip install --no-index --find-links <wheelhouse> -r requirements-dashboard.txt`. The project `.streamlit/config.toml` pins the dashboard's light palette. In the verified local virtual environment, Streamlit runtime and all five page flows were exercised with Streamlit's AppTest; browser rendering at multiple viewport widths remains unverified.
 
 The offline CLI demonstration remains available without Streamlit:
 
@@ -131,7 +131,7 @@ The live critic receives visible step/prefix information and is not passed `faul
 | Feature ablation and cross-model transfer | Planned |
 | Live Gemini mode | Implemented; provider verification pending project-local credentials and quota/billing approval |
 | Metrics, chart, suite | Implemented (Phase 6; synthetic evaluation only) |
-| Optional Streamlit dashboard | Implemented; optional dependency is absent in current environment, so UI runtime is not yet verified |
+| Optional Streamlit dashboard | Implemented; AppTest runtime flows and an offline UI task verified; visual browser/viewport check remains unverified |
 
 The current system is a mechanics demo, not a live LLM experiment or evidence of production policy effectiveness. The held-out task score must be interpreted with the documented synthetic-risk limitation. See `PROGRESS_LOG.md` for phase status and executed commands.
 

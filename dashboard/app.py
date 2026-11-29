@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import mimetypes
+import math
 from pathlib import Path
 from typing import Any
 
@@ -23,6 +24,7 @@ from dashboard.helpers import (
     RESEARCH_LIMITATION,
     TASKS,
     downloadable_artifacts,
+    execution_display_view,
     load_phase98_pilot_results,
     planner_output_for_task,
     run_offline_scenario,
@@ -30,12 +32,19 @@ from dashboard.helpers import (
     trace_table_rows,
     trajectory_chart_rows,
 )
+from dashboard.demo_scenarios import (
+    DEMO_POLICY_LABEL,
+    DEMO_SEED,
+    DEMO_TASK_ID,
+    run_test_only_intervention_demo,
+)
 from experiments.metrics import POLICIES
 
 
 PAGE_NAMES = (
     "Project Overview",
     "Interactive Execution",
+    "Demonstration Lab",
     "Decision Explanation",
     "No-Rollback Demonstration",
     "Research Results",
@@ -127,6 +136,24 @@ def current_result() -> dict[str, Any] | None:
     return result if isinstance(result, dict) else None
 
 
+def oracle_status_label(passed: Any) -> str:
+    if passed is True:
+        return "PASS"
+    if passed is False:
+        return "FAIL"
+    return "Not available"
+
+
+def risk_value_label(value: Any) -> str:
+    if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value):
+        return f"{value:.2f}"
+    return "Not available"
+
+
+def present_or_unavailable(value: Any) -> Any:
+    return value if value is not None else "Not available"
+
+
 def decision_reason(policy: str, event: dict[str, Any]) -> str:
     risk = event.get("failure_prob")
     action = event.get("decision")
@@ -211,40 +238,63 @@ elif page == "Interactive Execution":
             trace_path = temporary_trace_path(
                 st.session_state["dashboard_session_id"], task_id, int(seed), policy,
             )
-            with st.spinner("Running the deterministic Planner → policy → Coder → Verifier workflow…"):
+            with st.status("Offline execution in progress", expanded=True) as run_status:
+                run_status.write("Preparing the selected task and running the existing local workflow…")
                 result = run_offline_scenario(task_id, int(seed), policy, trace_path=trace_path)
+                run_status.write("Collecting the runner's plan, decision, code, and verifier records…")
             result["planner_output"] = planner_output_for_task(task_id)
             result["trace_path"] = str(trace_path)
             st.session_state["dashboard_last_result"] = result
             st.session_state["dashboard_last_inputs"] = {
                 "task_id": task_id, "seed": int(seed), "policy": policy,
             }
-            st.progress(1.0, text="Offline execution completed")
+            run_status.update(label="Offline execution completed", state="complete", expanded=False)
         except (FileNotFoundError, ValueError, OSError) as exc:
             st.session_state.pop("dashboard_last_result", None)
+            if "run_status" in locals():
+                run_status.update(label="Offline execution failed", state="error", expanded=True)
             st.error(f"The offline run could not complete: {exc}")
         except Exception:
             st.session_state.pop("dashboard_last_result", None)
+            if "run_status" in locals():
+                run_status.update(label="Offline execution failed", state="error", expanded=True)
             st.error("The offline run failed unexpectedly. The CLI remains available for diagnosis.")
 
     result = current_result()
     if result:
-        summary = result["summary"]
-        events = result.get("events", [])
+        view = execution_display_view(result)
+        summary = result.get("summary") if isinstance(result.get("summary"), dict) else {}
+        events = view["events"]
         st.divider()
-        st.subheader(f"Run trace · {summary['task_id']} · seed {summary['seed']}")
+        st.subheader(f"Run trace · {view['task_id'] or 'task unavailable'} · seed {view['seed'] if view['seed'] is not None else 'not available'}")
         info = st.columns(4)
-        info[0].metric("Final oracle result", "PASS" if summary["passed"] else "FAIL")
-        info[1].metric("Policy", POLICY_LABELS.get(summary["policy"], summary["policy"]))
-        info[2].metric("Executed steps", summary["steps_executed"])
-        info[3].metric("Applied interventions", summary["intervention_count"])
-        st.caption(
-            f"Scenario `{summary['scenario_hash']}` · injected fault: {summary['fault_type']} · "
-            f"aborted: {summary['aborted']} · offline LLM calls: {summary['llm_calls']}"
+        info[0].metric("Final oracle result", oracle_status_label(view["final_oracle_passed"]))
+        policy_name = view["policy"]
+        info[1].metric("Selected policy", POLICY_LABELS.get(policy_name, policy_name or "Not available"))
+        info[2].metric("Executed steps", present_or_unavailable(view["steps_executed"]))
+        info[3].metric("Applied interventions", present_or_unavailable(view["intervention_count"]))
+        fault_type = view["fault_type"] or "Not available"
+        fault_enabled = (
+            "enabled" if view["fault_enabled"] is True else
+            "not enabled" if view["fault_enabled"] is False else "status not available"
         )
+        st.caption(
+            f"Scenario `{view['scenario_hash'] or 'Not available'}` · injected fault: {fault_type} ({fault_enabled}) · "
+            f"fault step: {view['fault_step'] if view['fault_step'] is not None else 'Not available'} · "
+            f"aborted: {view['aborted']} · offline LLM calls: {summary.get('llm_calls', 'Not available')}"
+        )
+        if view["summary_verifier_mismatch"]:
+            st.error(
+                "The returned run summary and final step verifier disagree. Both recorded values are shown below; "
+                "the dashboard has not changed the task outcome."
+            )
 
-        with st.expander("Planner output", expanded=True):
-            for instruction in result.get("planner_output", []):
+        planner_output = result.get("planner_output")
+        planner_output = planner_output if isinstance(planner_output, list) else []
+        with st.expander("Initial Planner output", expanded=True):
+            if not planner_output:
+                st.info("The initial plan is not available in this result record.")
+            for instruction in planner_output:
                 st.code(instruction, language="text")
         if not events:
             st.info("The run produced no step events.")
@@ -274,10 +324,22 @@ elif page == "Interactive Execution":
                 st.json(event["verifier"])
             else:
                 st.info("Verifier did not run because the policy aborted before execution.")
-            st.metric("Final result", "PASS" if summary["passed"] else "FAIL")
+            st.markdown("### Final oracle result")
+            st.metric("Task outcome", oracle_status_label(view["final_oracle_passed"]))
+            if view["final_oracle_passed"] is False and view["verifier_passed"] is True:
+                st.warning(
+                    "The runner summary reports failure while the last step verifier reports pass. "
+                    "This is a recorded-field inconsistency; inspect the downloaded trace."
+                )
+            if view["final_oracle_passed"] is False and view["verifier_passed"] is None:
+                st.info("The task is recorded as failed/aborted, and no final verifier record is available.")
+            with st.expander("Preserved execution history"):
+                st.write(f"Recorded step events: {len(events)}. Events are displayed in their original order.")
+                st.dataframe(trace_table_rows(events), hide_index=True, use_container_width=True)
 
-        trace_path = Path(result.get("trace_path", ""))
-        if trace_path.is_file():
+        trace_value = result.get("trace_path")
+        trace_path = Path(trace_value) if isinstance(trace_value, (str, Path)) and trace_value else None
+        if trace_path is not None and trace_path.is_file():
             st.download_button(
                 "Download this run's temporary JSONL trace",
                 data=trace_path.read_bytes(),
@@ -287,25 +349,165 @@ elif page == "Interactive Execution":
             )
             st.caption("The trace is stored in a unique OS temporary directory, separate from frozen results.")
 
+elif page == "Demonstration Lab":
+    hero(
+        "Demonstration Lab",
+        "Compare the saved learned policy with a separately labeled, test-only repair demonstration.",
+    )
+    st.warning(
+        "Both scenarios are offline. The learned policy is never forced to intervene. "
+        "The test-only trigger is a separate mechanism and is not evidence of learned-policy effectiveness.",
+        icon="⚠️",
+    )
+    left_card, right_card = st.columns(2, gap="large")
+    with left_card:
+        with st.container(border=True):
+            st.subheader("Continue Without Intervention")
+            st.caption("ACTUAL LEARNED POLICY · Phase 4 saved model")
+            st.write(f"Fixed scenario: `{DEMO_TASK_ID}` · seed `{DEMO_SEED}`")
+            st.write("Runs the existing proposed-policy path and displays its actual model output and verifier result.")
+            with st.form("demo_learned_policy_form", clear_on_submit=False):
+                run_learned = st.form_submit_button("Run learned-policy scenario", type="primary")
+    with right_card:
+        with st.container(border=True):
+            st.subheader("Intervene and Replan")
+            st.caption("TEST-ONLY DEMONSTRATION · NOT A LEARNED-POLICY DECISION")
+            st.write(f"Fixed scenario: `{DEMO_TASK_ID}` · seed `{DEMO_SEED}`")
+            st.write("A test-only trigger runs only after the actual first verifier failure, then calls the real Planner and Coder.")
+            with st.form("demo_test_intervention_form", clear_on_submit=False):
+                run_test_intervention = st.form_submit_button("Run test-only intervention", type="primary")
+
+    if run_learned:
+        try:
+            if "dashboard_session_id" not in st.session_state:
+                import uuid
+                st.session_state["dashboard_session_id"] = uuid.uuid4().hex
+            trace_path = temporary_trace_path(
+                st.session_state["dashboard_session_id"], DEMO_TASK_ID, DEMO_SEED, "proposed",
+            )
+            with st.spinner("Running the saved proposed policy through the existing offline runner…"):
+                learned_result = run_offline_scenario(
+                    DEMO_TASK_ID, DEMO_SEED, "proposed", trace_path=trace_path,
+                )
+                learned_result["planner_output"] = planner_output_for_task(DEMO_TASK_ID)
+                learned_result["trace_path"] = str(trace_path)
+            st.session_state["demo_lab_learned_result"] = learned_result
+        except Exception:
+            st.error("The saved learned-policy scenario failed. No result was substituted or fabricated.")
+
+    if run_test_intervention:
+        try:
+            with st.spinner("Running the deterministic test-only scenario through local Planner, Coder, and Verifier…"):
+                st.session_state["demo_lab_test_result"] = run_test_only_intervention_demo()
+        except Exception:
+            st.error("The test-only scenario failed. No intervention or verifier outcome was substituted.")
+
+    st.divider()
+    result_a, result_b = st.columns(2, gap="large")
+    with result_a:
+        st.markdown("### Actual learned-policy run")
+        learned_result = st.session_state.get("demo_lab_learned_result")
+        if not isinstance(learned_result, dict):
+            st.info("Select **Run learned-policy scenario** to execute the saved policy.")
+        else:
+            learned_view = execution_display_view(learned_result)
+            learned_events = learned_view["events"]
+            if not learned_events:
+                st.error("The runner returned no step events.")
+            else:
+                st.write(f"Task `{learned_view['task_id']}` · seed `{learned_view['seed']}`")
+                st.write("**Initial task**")
+                task_record = next((task for task in TASKS if task.task_id == DEMO_TASK_ID), None)
+                st.write(task_record.prompt if task_record is not None else "Task prompt not available.")
+                plan = learned_result.get("planner_output")
+                st.write("**Actual Planner instruction**")
+                st.code(plan[0] if isinstance(plan, list) and plan else "Not recorded", language="text")
+                decision_event = learned_events[0]
+                st.write("**Decision-time features**")
+                st.json(decision_event.get("features", {}))
+                st.write("**Actual model prediction and costs**")
+                details = decision_event.get("policy_decision_details")
+                if isinstance(details, dict):
+                    st.json(details)
+                else:
+                    st.info("No model details were recorded by the runner.")
+                st.metric("Actual policy decision", str(decision_event.get("decision", "unknown")).upper())
+                st.write("**Coder output**")
+                st.code(decision_event.get("code") or "(no code produced)", language="python")
+                st.write("**Actual verifier record**")
+                if decision_event.get("verifier") is not None:
+                    st.json(decision_event["verifier"])
+                else:
+                    st.info("The verifier did not run for this step.")
+                st.metric("Final oracle", oracle_status_label(learned_view["final_oracle_passed"]))
+                st.caption("This is the saved Phase 4 learned policy's actual run; its action is not overridden here.")
+
+    with result_b:
+        st.markdown("### Test-only intervention run")
+        test_result = st.session_state.get("demo_lab_test_result")
+        if not isinstance(test_result, dict):
+            st.info("Select **Run test-only intervention** to execute the separate demonstration.")
+        else:
+            st.error(DEMO_POLICY_LABEL)
+            summary = test_result.get("summary", {})
+            scenario = test_result.get("scenario")
+            task_id = summary.get("task_id", DEMO_TASK_ID)
+            seed = summary.get("seed", DEMO_SEED)
+            st.write(f"Task `{task_id}` · seed `{seed}` · run `{test_result.get('run_id')}`")
+            task_record = next((task for task in TASKS if task.task_id == task_id), None)
+            if task_record is not None:
+                st.write("**Initial task**")
+                st.write(task_record.prompt)
+            initial_plan = test_result.get("initial_plan", [])
+            st.write("**Actual initial Planner instruction**")
+            st.code(initial_plan[0] if initial_plan else "Not recorded", language="text")
+            st.write("**Recorded execution events**")
+            for event in test_result.get("events", []):
+                with st.container(border=True):
+                    st.markdown(f"**Step {event.get('step_index')} · {event.get('decision', '').upper()}**")
+                    st.json({
+                        "features": event.get("features"),
+                        "instruction": event.get("instruction"),
+                        "code_before": event.get("code_before"),
+                        "code_after": event.get("code"),
+                        "verifier": event.get("verifier"),
+                        "corrective_guidance": event.get("corrective_guidance"),
+                        "planner_replanned": event.get("planner_replanned"),
+                    })
+            st.write("**Actual lifecycle timeline**")
+            st.dataframe(test_result.get("timeline", []), hide_index=True, use_container_width=True)
+            checks = test_result.get("integrity_checks", {})
+            if checks:
+                st.write("**Programmatic no-rollback checks**")
+                st.json(checks)
+            st.metric("Final oracle", oracle_status_label(summary.get("passed")))
+            st.caption(
+                f"Injected fault: {getattr(scenario, 'fault_type', 'not available')} · "
+                f"fault enabled: {getattr(scenario, 'fault_enabled', 'not available')} · "
+                "The intervention is test-only and is not a learned-policy decision."
+            )
+
 elif page == "Decision Explanation":
     hero("Decision Explanation", "Inspect the exact features and rule used by the selected policy.")
     result = current_result()
-    if not result or not result.get("events"):
+    if not result or not execution_display_view(result)["events"]:
         st.info("Run a task on Interactive Execution to see its actual decision record here.")
     else:
-        event = result["events"][-1]
-        policy = result["summary"]["policy"]
+        view = execution_display_view(result)
+        event = view["events"][-1]
+        policy = view["policy"]
         st.markdown(f"### {POLICY_LABELS.get(policy, policy)}")
         left, right = st.columns([1, 1.2])
         with left:
             st.markdown("**Input features**")
             st.json(event.get("features", {}))
-            st.metric("Failure risk input", f"{event.get('failure_prob', float('nan')):.2f}")
+            st.metric("Failure risk input", risk_value_label(event.get("failure_prob")))
             st.caption("The offline arithmetic suite supplies a neutral 0.5 prior; it is not calibrated failure probability.")
         with right:
             st.markdown("**Observed decision**")
             st.metric("Selected action", str(event.get("decision", "unknown")).upper())
             st.write(decision_reason(policy, event))
+            st.write("**Decision record reason:**", event.get("decision_reason") or "Not available")
             details = event.get("policy_decision_details")
             if policy == "proposed" and details:
                 st.markdown("**Phase 4 binary model prediction and costs**")
@@ -331,24 +533,29 @@ elif page == "Decision Explanation":
 elif page == "No-Rollback Demonstration":
     hero("No-Rollback Demonstration", "Follow the actual execution records from a recent offline run.")
     result = current_result()
-    if not result:
+    if not result or not execution_display_view(result)["events"]:
         st.info("Run a task on Interactive Execution to populate this view with real execution records.")
     else:
-        summary = result["summary"]
-        events = result.get("events", [])
+        view = execution_display_view(result)
+        events = view["events"]
         st.warning(
             "This view shows the selected task's executed offline trace. It does not display counterfactual outcomes "
             "as applied actions.",
             icon="⚠️",
         )
         st.markdown("#### 1 · Initial plan")
-        for instruction in result.get("planner_output", []):
+        planner_output = result.get("planner_output")
+        planner_output = planner_output if isinstance(planner_output, list) else []
+        if not planner_output:
+            st.info("The initial plan is not available in this result record.")
+        for instruction in planner_output:
             st.code(instruction, language="text")
-        for event in events:
+        for index, event in enumerate(events):
             with st.container(border=True):
                 st.markdown(f"#### Step {event.get('step_index', '?')} · decision point")
                 st.write("**Observed instruction:**", event.get("faulted_instruction", "(not recorded)"))
                 st.write("**Decision:**", event.get("decision"), "· risk input:", event.get("failure_prob"))
+                st.write("**Policy:**", POLICY_LABELS.get(view["policy"], view["policy"] or "Not available"))
                 if event.get("decision") == "abort":
                     st.warning("Execution stopped before this step. The verifier did not run.")
                 elif event.get("intervention"):
@@ -357,6 +564,16 @@ elif page == "No-Rollback Demonstration":
                     st.write("**Planner replanned:**", bool(event.get("planner_replanned")))
                     st.write("**Code preserved before this step:**")
                     st.code(event.get("code_before", ""), language="python")
+                    prior_events = events[:index]
+                    if prior_events:
+                        st.write("**Earlier execution history retained before intervention:**")
+                        for prior in prior_events:
+                            st.write(
+                                f"Step {prior.get('step_index', '?')}: decision={prior.get('decision', 'Not available')}, "
+                                f"code snapshot={prior.get('code', '(not recorded)')!r}"
+                            )
+                    else:
+                        st.caption("No earlier steps had executed at this intervention point; the empty prefix is preserved.")
                 else:
                     st.info("No intervention was applied at this decision.")
                 st.write("**Coder output after this step:**")
@@ -365,12 +582,18 @@ elif page == "No-Rollback Demonstration":
                     st.write("**Verifier feedback:**")
                     st.json(event["verifier"])
         st.markdown("#### Final verification")
-        st.metric("Final oracle result", "PASS" if summary["passed"] else "FAIL")
+        verifier_label = oracle_status_label(view["verifier_passed"])
+        oracle_label = oracle_status_label(view["final_oracle_passed"])
+        final_cols = st.columns(2)
+        final_cols[0].metric("Last verifier feedback", verifier_label)
+        final_cols[1].metric("Final oracle result", oracle_label)
+        if view["summary_verifier_mismatch"]:
+            st.warning("The summary and final verifier disagree; the original records are preserved and shown as recorded.")
         st.write(
-            f"Applied interventions: {summary['intervention_count']} · "
-            f"final result: {summary['final_result']!r} · aborted: {summary['aborted']}"
+            f"Applied interventions: {view['intervention_count']} · "
+            f"final actual value: {view['final_result']!r} · aborted: {view['aborted']}"
         )
-        st.caption("History is retained; the offline repair path appends guidance and continues from current code.")
+        st.caption("The timeline is built from the actual offline event ledger. Phase 9.8 choices are counterfactual and are not applied here.")
 
 else:  # Research Results
     hero("Research Results", "The recorded Phase 9.8 pilot is shown separately from the interactive application.")

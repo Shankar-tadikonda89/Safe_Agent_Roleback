@@ -3,6 +3,7 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from dashboard import helpers
@@ -11,6 +12,55 @@ from run_demo import TASKS
 
 
 class DashboardHelperTests(unittest.TestCase):
+    def test_execution_display_handles_fault_type_in_summary_or_scenario(self):
+        result = {
+            "summary": {"task_id": "task_x", "seed": 4, "passed": False, "steps": 1},
+            "scenario": SimpleNamespace(
+                fault_type="misleading_planner_instruction", fault_enabled=True, fault_step=0,
+            ),
+            "events": [{
+                "task_id": "task_x", "seed": 4, "decision": "continue",
+                "fault_type": "misleading_planner_instruction", "fault_enabled": True,
+                "step_executed": True, "verifier": {"passed": False, "actual": 40, "expected": 42},
+            }],
+        }
+        original_summary = dict(result["summary"])
+        view = helpers.execution_display_view(result)
+        self.assertEqual(view["fault_type"], "misleading_planner_instruction")
+        self.assertTrue(view["fault_enabled"])
+        self.assertEqual(view["fault_step"], 0)
+        self.assertFalse(view["final_oracle_passed"])
+        self.assertFalse(view["summary_verifier_mismatch"])
+        self.assertEqual(result["summary"], original_summary)
+
+        result["summary"]["fault_type"] = "summary_recorded_type"
+        self.assertEqual(helpers.execution_display_view(result)["fault_type"], "summary_recorded_type")
+
+    def test_execution_display_handles_missing_fault_and_incomplete_summary(self):
+        result = {"summary": {"passed": True}, "events": [{"decision": "continue"}]}
+        view = helpers.execution_display_view(result)
+        self.assertIsNone(view["fault_type"])
+        self.assertIsNone(view["fault_enabled"])
+        self.assertIsNone(view["task_id"])
+        self.assertIsNone(view["steps_executed"])
+        self.assertTrue(view["final_oracle_passed"])
+        self.assertFalse(view["summary_verifier_mismatch"])
+
+        empty = helpers.execution_display_view({"summary": None, "events": "invalid"})
+        self.assertFalse(empty["summary_available"])
+        self.assertEqual(empty["events"], [])
+        self.assertIsNone(empty["final_oracle_passed"])
+
+    def test_execution_display_preserves_a_verifier_summary_disagreement(self):
+        result = {
+            "summary": {"passed": False},
+            "events": [{"verifier": {"passed": True, "actual": 42, "expected": 42}}],
+        }
+        view = helpers.execution_display_view(result)
+        self.assertFalse(view["final_oracle_passed"])
+        self.assertTrue(view["verifier_passed"])
+        self.assertTrue(view["summary_verifier_mismatch"])
+
     def test_offline_run_delegates_to_existing_runner_with_selected_inputs(self):
         with tempfile.TemporaryDirectory(dir=Path(__file__).resolve().parents[1]) as directory:
             trace = Path(directory) / "trace.jsonl"
@@ -120,6 +170,52 @@ class DashboardHelperTests(unittest.TestCase):
         self.assertIn("with st.form(\"offline_execution_form\"", source)
         self.assertIn("if run_clicked:", source)
         self.assertIn("dashboard_last_result", source)
+        self.assertNotIn("summary['fault_type']", source)
+        self.assertIn("execution_display_view(result)", source)
+
+    def test_demonstration_lab_runs_both_scenarios_and_navigation_does_not_rerun(self):
+        try:
+            from streamlit.testing.v1 import AppTest
+        except ImportError:
+            self.skipTest("Streamlit is available only in the project virtual environment")
+
+        app_path = Path(__file__).resolve().parents[1] / "dashboard" / "app.py"
+        app = AppTest.from_file(str(app_path)).run()
+        app.radio[0].set_value("Demonstration Lab").run()
+        self.assertFalse(app.exception)
+        self.assertEqual([button.label for button in app.button], [
+            "Run learned-policy scenario", "Run test-only intervention",
+        ])
+
+        app.button[0].click().run()
+        self.assertFalse(app.exception)
+        learned = app.session_state["demo_lab_learned_result"]
+        self.assertEqual(learned["events"][0]["decision"], "continue")
+        self.assertEqual(learned["events"][0]["policy_decision_details"]["helpful_intervention_probability"], 0.5)
+        self.assertFalse(learned["summary"]["passed"])
+
+        app.button[1].click().run()
+        self.assertFalse(app.exception)
+        test_only = app.session_state["demo_lab_test_result"]
+        self.assertTrue(test_only["intervention_applied"])
+        self.assertEqual(test_only["events"][0]["verifier"]["passed"], False)
+        self.assertEqual(test_only["events"][-1]["verifier"]["passed"], True)
+        original_run_id = test_only["run_id"]
+
+        app.radio[0].set_value("Project Overview").run()
+        app.radio[0].set_value("Demonstration Lab").run()
+        self.assertFalse(app.exception)
+        self.assertEqual(app.session_state["demo_lab_test_result"]["run_id"], original_run_id)
+        self.assertEqual(app.session_state["demo_lab_learned_result"]["summary"]["run_id"], learned["summary"]["run_id"])
+
+    def test_streamlit_theme_explicitly_pins_light_palette_and_no_blanket_text_override(self):
+        root = Path(__file__).resolve().parents[1]
+        config = (root / ".streamlit" / "config.toml").read_text(encoding="utf-8")
+        app_source = (root / "dashboard" / "app.py").read_text(encoding="utf-8")
+        self.assertIn('base = "light"', config)
+        self.assertIn('backgroundColor = "#F3F6FB"', config)
+        self.assertIn('textColor = "#172B4D"', config)
+        self.assertNotIn('[data-testid="stSidebar"] *', app_source)
 
     def test_temporary_trace_paths_are_unique_and_outside_frozen_results(self):
         first = helpers.temporary_trace_path("abc123", "task_02", 42, "proposed")

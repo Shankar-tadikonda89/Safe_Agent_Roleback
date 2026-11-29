@@ -43,3 +43,23 @@ data/private/
 
 # Local machine-specific Streamlit overrides; keep the project theme config.
 .streamlit/config.local.toml
+
+# Generated model files, exports, and local analysis scratch data
+*.joblib
+*.pickle
+*.pkl
+*.pt
+*.pth
+*.onnx
+outputs/
+reports/generated/
+data/exports/
+data/scratch/
+
+# Notebook, test, and operating-system state
+.ipynb_checkpoints/
+.pytest_cache/
+.coverage
+htmlcov/
+Thumbs.db
+.DS_Store
